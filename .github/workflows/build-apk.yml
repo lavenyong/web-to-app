@@ -1,0 +1,145 @@
+name: Build Web to APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: 'Nama Aplikasi'
+        required: true
+        default: 'Lavnyong'
+      app_url:
+        description: 'URL Website (contoh: https://domainkamu.com)'
+        required: true
+        default: 'https://example.com'
+      package_id:
+        description: 'Package ID Android (contoh: com.pagasus.com)'
+        required: true
+        default: 'com.pagasus.com'
+      app_version:
+        description: 'Versi Aplikasi (contoh: 1.0.0)'
+        required: false
+        default: '1.0.0'
+      logo_url:
+        description: 'URL Logo PNG/JPG (kosongkan jika pakai assets/icon.png)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Configure App Name, URL, Package ID, Version & Logo
+        run: |
+          python3 - << 'EOF'
+          import os, urllib.request
+          from pathlib import Path
+
+          app_name = os.environ.get("APP_NAME", "Lavnyong").strip() or "Lavnyong"
+          app_url = os.environ.get("APP_URL", "https://example.com").strip() or "https://example.com"
+          pkg_id = os.environ.get("PKG_ID", "com.pagasus.com").strip() or "com.pagasus.com"
+          app_ver = os.environ.get("APP_VER", "1.0.0").strip() or "1.0.0"
+          logo_url = os.environ.get("LOGO_URL", "").strip()
+
+          # Update strings.xml
+          strings_path = Path("android/app/src/main/res/values/strings.xml")
+          strings_xml = f'''<resources>
+              <string name="app_name">{app_name}</string>
+              <string name="app_url">{app_url}</string>
+          </resources>
+          '''
+          strings_path.write_text(strings_xml, encoding="utf-8")
+
+          # Update build.gradle applicationId & versionName
+          gradle_path = Path("android/app/build.gradle")
+          gradle_txt = gradle_path.read_text(encoding="utf-8")
+          gradle_txt = gradle_txt.replace("com.lavnyong.app", pkg_id)
+          gradle_txt = gradle_txt.replace('versionName "1.0"', f'versionName "{app_ver}"')
+          gradle_path.write_text(gradle_txt, encoding="utf-8")
+
+          # Download custom logo if logo_url provided
+          icon_src = Path("assets/icon.png")
+          icon_src.parent.mkdir(parents=True, exist_ok=True)
+          if logo_url:
+              print("Downloading logo from:", logo_url)
+              req = urllib.request.Request(logo_url, headers={"User-Agent": "Mozilla/5.0"})
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  icon_src.write_bytes(resp.read())
+          EOF
+        env:
+          APP_NAME: ${{ github.event.inputs.app_name }}
+          APP_URL: ${{ github.event.inputs.app_url }}
+          PKG_ID: ${{ github.event.inputs.package_id }}
+          APP_VER: ${{ github.event.inputs.app_version }}
+          LOGO_URL: ${{ github.event.inputs.logo_url }}
+
+      - name: Generate Android Launcher Icons from Logo
+        run: |
+          python3 -m pip install --quiet pillow || true
+          python3 - << 'EOF'
+          from pathlib import Path
+          try:
+              from PIL import Image
+              src = Path("assets/icon.png")
+              if src.exists():
+                  im = Image.open(src).convert("RGBA")
+                  sizes = {
+                      "mipmap-mdpi": 48,
+                      "mipmap-hdpi": 72,
+                      "mipmap-xhdpi": 96,
+                      "mipmap-xxhdpi": 144,
+                      "mipmap-xxxhdpi": 192,
+                  }
+                  for folder, sz in sizes.items():
+                      out_dir = Path("android/app/src/main/res") / folder
+                      out_dir.mkdir(parents=True, exist_ok=True)
+                      resized = im.resize((sz, sz), Image.LANCZOS)
+                      resized.save(out_dir / "ic_launcher.png", "PNG")
+                      resized.save(out_dir / "ic_launcher_round.png", "PNG")
+                  print("Generated all mipmap icons from", src)
+              else:
+                  print("No assets/icon.png found, keeping default icon")
+          except Exception as e:
+              print("Icon generation skipped:", e)
+          EOF
+
+      - name: Build Debug APK with Gradle
+        working-directory: android
+        run: |
+          chmod +x gradlew || true
+          gradle wrapper --gradle-version 8.5 || true
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Rename APK Output
+        run: |
+          mkdir -p dist
+          SAFE_NAME=$(echo "${{ github.event.inputs.app_name }}" | tr ' ' '-' | tr -cd '[:alnum:]-_')
+          SAFE_VER=$(echo "${{ github.event.inputs.app_version }}" | tr -cd '[:alnum:].-_')
+          cp android/app/build/outputs/apk/debug/app-debug.apk "dist/${SAFE_NAME:-Lavnyong}-v${SAFE_VER:-1.0.0}.apk"
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ github.event.inputs.app_name }}-apk
+          path: dist/*.apk
+
+      - name: Create GitHub Release with APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: "${{ github.event.inputs.app_name }} v${{ github.event.inputs.app_version }} (#${{ github.run_number }})"
+          files: dist/*.apk
