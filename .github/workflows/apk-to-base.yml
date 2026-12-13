@@ -1,0 +1,110 @@
+name: APK To Base Project
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'GitHub Release Tag berisi file .apk'
+        required: true
+        type: string
+      asset_name:
+        description: 'Nama file .apk di Release'
+        required: true
+        type: string
+      mode:
+        description: 'Mode decompile (full / jadx / apktool)'
+        required: false
+        default: 'full'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  decompile:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install Apktool & JADX
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y unzip zip wget curl
+
+          # Install Apktool
+          APKTOOL_VER="2.10.0"
+          wget -q "https://raw.githubusercontent.com/iBotPeaches/Apktool/master/scripts/linux/apktool" -O apktool
+          wget -q "https://github.com/iBotPeaches/Apktool/releases/download/v${APKTOOL_VER}/apktool_${APKTOOL_VER}.jar" -O apktool.jar
+          chmod +x apktool
+          sudo mv apktool /usr/local/bin/apktool
+          sudo mv apktool.jar /usr/local/bin/apktool.jar
+
+          # Install JADX
+          JADX_VER="1.5.1"
+          wget -q "https://github.com/skylot/jadx/releases/download/v${JADX_VER}/jadx-${JADX_VER}.zip" -O jadx.zip
+          sudo mkdir -p /opt/jadx
+          sudo unzip -q jadx.zip -d /opt/jadx
+          sudo chmod +x /opt/jadx/bin/jadx
+          sudo ln -sf /opt/jadx/bin/jadx /usr/local/bin/jadx
+          rm -f jadx.zip
+
+      - name: Download APK dari GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p work
+          gh release download "${{ github.event.inputs.release_tag }}" \
+            -p "${{ github.event.inputs.asset_name }}" \
+            -D work
+          mv "work/${{ github.event.inputs.asset_name }}" work/input.apk
+          ls -lh work/input.apk
+
+      - name: Convert APK ke Base Project
+        run: |
+          MODE="${{ github.event.inputs.mode }}"
+          OUT="work/base-project"
+          mkdir -p "$OUT"
+
+          if [ "$MODE" = "full" ] || [ "$MODE" = "jadx" ]; then
+            echo "Running JADX (Java/Gradle Base)..."
+            jadx --export-gradle -d "$OUT/gradle-java-base" work/input.apk || jadx -d "$OUT/gradle-java-base" work/input.apk || true
+          fi
+
+          if [ "$MODE" = "full" ] || [ "$MODE" = "apktool" ]; then
+            echo "Running Apktool (Manifest/Resources/Smali Base)..."
+            apktool d work/input.apk -o "$OUT/apktool-base" -f || true
+          fi
+
+          cat << 'EOF' > "$OUT/README.txt"
+          LAVNYONG BUILDER - APK TO BASE PROJECT
+          ======================================
+          - gradle-java-base/ : Source Java + struktur Gradle hasil export JADX (bisa dibuka di Android Studio).
+          - apktool-base/     : AndroidManifest.xml, res/, assets/, dan smali/ hasil Apktool (bisa di-build ulang jadi APK).
+          EOF
+
+          BASE_NAME="${{ github.event.inputs.asset_name }}"
+          BASE_NAME="${BASE_NAME%.apk}"
+          cd work
+          zip -r -q "base-${BASE_NAME}.zip" base-project
+          ls -lh "base-${BASE_NAME}.zip"
+          echo "BASE_ZIP=work/base-${BASE_NAME}.zip" >> $GITHUB_ENV
+
+      - name: Upload Base ZIP ke Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ github.event.inputs.release_tag }}" "${{ env.BASE_ZIP }}" --clobber
+
+      - name: Upload Base ZIP Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: base-project-zip
+          path: ${{ env.BASE_ZIP }}
+          retention-days: 3
