@@ -320,7 +320,7 @@ jobs:
       - name: Bundle App Assets & Libraries
         run: |
           python3 - << 'EOF'
-          import os
+          import os, re
           from pathlib import Path
 
           # Add material & webkit dependencies for richer native UI
@@ -351,7 +351,7 @@ jobs:
               mnr = parts[1] if len(parts) > 1 else 0
               pat = parts[2] if len(parts) > 2 else 0
               mb = 20 + max(0, maj - 1) * 8 + mnr * 2 + (pat // 2)
-          mb = max(0, min(mb, 42))
+          mb = max(0, min(mb, 200))
           if mb > 0:
               assets_dir = Path("android/app/src/main/assets")
               assets_dir.mkdir(parents=True, exist_ok=True)
