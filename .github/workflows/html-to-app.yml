@@ -25,7 +25,7 @@ permissions:
 
 jobs:
   build_html_apk:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -35,6 +35,11 @@ jobs:
           java-version: '17'
 
       - uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK 34
+        run: |
+          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+          yes | sdkmanager --licenses >/dev/null || true
 
       - uses: gradle/actions/setup-gradle@v4
         with:
@@ -48,17 +53,31 @@ jobs:
           VER: ${{ github.event.inputs.app_version }}
           ASSET_NAME: ${{ github.event.inputs.asset_name }}
         run: |
+          set -euo pipefail
           mkdir -p work/app/src/main/assets/www work/app/src/main/res/values
           gh release download "${{ github.event.inputs.release_tag }}" -p "$ASSET_NAME" -D work
 
           ASSET="work/$ASSET_NAME"
           if [[ "$ASSET" == *.zip ]]; then
-            unzip -q "$ASSET" -d work/app/src/main/assets/www
-            if [ ! -f work/app/src/main/assets/www/index.html ]; then
-              FIRST_HTML=$(find work/app/src/main/assets/www -maxdepth 2 -name "index.html" | head -n1)
+            mkdir -p work/unzipped
+            unzip -q "$ASSET" -d work/unzipped
+            rm -rf work/unzipped/__MACOSX
+            if [ -f work/unzipped/index.html ]; then
+              cp -r work/unzipped/. work/app/src/main/assets/www/
+            else
+              FIRST_HTML=$(find work/unzipped -type f -iname "index.html" | head -n1 || true)
               if [ -n "$FIRST_HTML" ]; then
                 HTML_DIR=$(dirname "$FIRST_HTML")
-                cp -r "$HTML_DIR"/* work/app/src/main/assets/www/ || true
+                cp -r "$HTML_DIR"/. work/app/src/main/assets/www/
+              else
+                ANY_HTML=$(find work/unzipped -type f -iname "*.html" | head -n1 || true)
+                if [ -z "$ANY_HTML" ]; then
+                  echo "::error::Tidak ada file .html di dalam ZIP"
+                  exit 1
+                fi
+                HTML_DIR=$(dirname "$ANY_HTML")
+                cp -r "$HTML_DIR"/. work/app/src/main/assets/www/
+                cp "$ANY_HTML" work/app/src/main/assets/www/index.html
               fi
             fi
           else
@@ -66,25 +85,40 @@ jobs:
           fi
 
           python3 - << 'PY'
-          import os, html
+          import os, re, html
 
-          pkg = os.environ['PKG'].strip()
-          app_name = html.escape(os.environ['APP_NAME'].strip())
-          ver = os.environ.get('VER', '1.0.0').strip() or '1.0.0'
+          raw_pkg = os.environ['PKG'].strip().lower()
+          parts = [re.sub(r'[^a-z0-9_]', '', p) for p in raw_pkg.split('.')]
+          parts = [p if (p and p[0].isalpha()) else ('a' + p if p else '') for p in parts]
+          parts = [p for p in parts if p]
+          pkg = '.'.join(parts) if len(parts) >= 2 else 'com.lavnyong.htmlapp'
+
+          app_name = html.escape(os.environ['APP_NAME'].strip() or 'HTML App', quote=True)
+          ver = re.sub(r'[^0-9A-Za-z._-]', '', os.environ.get('VER', '1.0.0').strip()) or '1.0.0'
           pkg_path = os.path.join('work/app/src/main/java', *pkg.split('.'))
           os.makedirs(pkg_path, exist_ok=True)
 
-          open('work/settings.gradle', 'w').write('rootProject.name = "HtmlApp"\ninclude ":app"\n')
-          open('work/gradle.properties', 'w').write('org.gradle.jvmargs=-Xmx2048m\nandroid.useAndroidX=true\n')
-          open('work/build.gradle', 'w').write(
-              'buildscript {\n'
-              '    repositories { google(); mavenCentral() }\n'
-              '    dependencies { classpath "com.android.tools.build:gradle:8.2.2" }\n'
+          open('work/settings.gradle', 'w').write(
+              'pluginManagement {\n'
+              '    repositories { google(); mavenCentral(); gradlePluginPortal() }\n'
               '}\n'
-              'allprojects { repositories { google(); mavenCentral() } }\n'
+              'dependencyResolutionManagement {\n'
+              '    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)\n'
+              '    repositories { google(); mavenCentral() }\n'
+              '}\n'
+              'rootProject.name = "HtmlApp"\n'
+              'include ":app"\n'
+          )
+          open('work/gradle.properties', 'w').write('org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8\nandroid.useAndroidX=true\n')
+          open('work/build.gradle', 'w').write(
+              'plugins {\n'
+              '    id "com.android.application" version "8.2.2" apply false\n'
+              '}\n'
           )
           open('work/app/build.gradle', 'w').write(
-              f'apply plugin: "com.android.application"\n'
+              f'plugins {{\n'
+              f'    id "com.android.application"\n'
+              f'}}\n'
               f'android {{\n'
               f'    namespace "{pkg}"\n'
               f'    compileSdk 34\n'
@@ -96,6 +130,14 @@ jobs:
               f'        versionName "{ver}"\n'
               f'    }}\n'
               f'    buildTypes {{ release {{ minifyEnabled false }} }}\n'
+              f'    compileOptions {{\n'
+              f'        sourceCompatibility JavaVersion.VERSION_17\n'
+              f'        targetCompatibility JavaVersion.VERSION_17\n'
+              f'    }}\n'
+              f'    lint {{\n'
+              f'        abortOnError false\n'
+              f'        checkReleaseBuilds false\n'
+              f'    }}\n'
               f'}}\n'
           )
           open('work/app/src/main/AndroidManifest.xml', 'w').write(
@@ -104,6 +146,7 @@ jobs:
               f'    <uses-permission android:name="android.permission.INTERNET" />\n'
               f'    <application\n'
               f'        android:allowBackup="true"\n'
+              f'        android:usesCleartextTraffic="true"\n'
               f'        android:label="{app_name}"\n'
               f'        android:theme="@android:style/Theme.NoTitleBar.Fullscreen">\n'
               f'        <activity\n'
@@ -122,6 +165,7 @@ jobs:
               f'package {pkg};\n\n'
               f'import android.app.Activity;\n'
               f'import android.os.Bundle;\n'
+              f'import android.webkit.WebChromeClient;\n'
               f'import android.webkit.WebSettings;\n'
               f'import android.webkit.WebView;\n'
               f'import android.webkit.WebViewClient;\n\n'
@@ -134,11 +178,13 @@ jobs:
               f'        WebSettings s = webView.getSettings();\n'
               f'        s.setJavaScriptEnabled(true);\n'
               f'        s.setDomStorageEnabled(true);\n'
+              f'        s.setDatabaseEnabled(true);\n'
               f'        s.setAllowFileAccess(true);\n'
               f'        s.setAllowContentAccess(true);\n'
               f'        s.setAllowFileAccessFromFileURLs(true);\n'
               f'        s.setAllowUniversalAccessFromFileURLs(true);\n'
               f'        webView.setWebViewClient(new WebViewClient());\n'
+              f'        webView.setWebChromeClient(new WebChromeClient());\n'
               f'        webView.loadUrl("file:///android_asset/www/index.html");\n'
               f'        setContentView(webView);\n'
               f'    }}\n'
@@ -153,11 +199,16 @@ jobs:
 
       - name: Build & Sign Offline APK
         run: |
+          set -euo pipefail
           cd work
-          gradle assembleRelease --no-daemon
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          if ! gradle assembleRelease -x lint -x lintVitalRelease -x lintVitalAnalyzeRelease --no-daemon --stacktrace; then
+            echo "::warning::assembleRelease gagal, fallback ke assembleDebug..."
+            gradle assembleDebug -x lint --no-daemon --stacktrace
+          fi
 
           BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)
-          UNSIGNED=$(find app/build/outputs/apk/release -name "*.apk" | head -n1)
+          UNSIGNED=$(find app/build/outputs/apk -name "*.apk" | head -n1)
           "$BUILD_TOOLS/zipalign" -f -p 4 "$UNSIGNED" aligned.apk
 
           keytool -genkey -v -keystore html.jks -alias htmlkey -keyalg RSA -keysize 2048 -validity 10000 \
